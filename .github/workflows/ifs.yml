@@ -1,0 +1,152 @@
+name: Download and preprocess IFS
+
+on:
+  schedule:
+    - cron: '0 2 * * *'   # 18Z cycle (previous day, published ~01 UTC)
+    - cron: '0 8 * * *'   # 00Z cycle (published ~07 UTC)
+    - cron: '0 14 * * *'  # 06Z cycle (published ~13 UTC)
+    - cron: '0 20 * * *'  # 12Z cycle (published ~19 UTC)
+  workflow_dispatch:
+    inputs:
+      cycle:
+        description: 'IFS cycle to run'
+        required: false
+        default: '12'
+        type: choice
+        options:
+          - '00'
+          - '06'
+          - '12'
+          - '18'
+
+permissions:
+  contents: write   # needed to push the generated data back to the repo
+
+concurrency:
+  # one run at a time for this model repo
+  group: ifs-run
+  cancel-in-progress: false
+
+jobs:
+  run-notebook:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.10'  # Specify the Python version you need
+
+      - name: Cache Python packages
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ hashFiles('**/requirements.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-
+      - name: Create virtual environment
+        run: |
+          python -m venv venv
+          source venv/bin/activate
+          pip install --upgrade pip
+          pip install jupyter nbconvert
+          pip install -r requirements.txt  # Install your dependencies
+      - name: Resolve IFS cycle
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
+          INPUT_CYCLE: ${{ inputs.cycle }}
+        run: |
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            case "$EVENT_SCHEDULE" in
+              "0 2 * * *")  IFS_CYCLE=18 ;;
+              "0 8 * * *")  IFS_CYCLE=00 ;;
+              "0 14 * * *") IFS_CYCLE=06 ;;
+              "0 20 * * *") IFS_CYCLE=12 ;;
+              *) echo "::error::unknown schedule '$EVENT_SCHEDULE'"; exit 1 ;;
+            esac
+          else
+            IFS_CYCLE="${INPUT_CYCLE:-12}"
+          fi
+          case "$IFS_CYCLE" in
+            00|06|12|18) ;;
+            *) echo "::error::unknown cycle '$IFS_CYCLE'"; exit 1 ;;
+          esac
+          echo "IFS_CYCLE=$IFS_CYCLE" >> "$GITHUB_ENV"
+          echo "Running IFS cycle ${IFS_CYCLE}Z"
+      - name: pull repo
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git config --global user.name "subhrajitjubu"
+          git config --global user.email "66462700+subhrajitjubu@users.noreply.github.com"
+          git fetch origin main
+          git reset --hard FETCH_HEAD
+
+      - name: Run Jupyter Notebook
+        run: |
+          source venv/bin/activate
+          mkdir -p IFS && find IFS -type f \( -name '*.json' -o -name '*.mbin' \) -delete
+          ipython -c "%run src/singlelevel.ipynb"
+          rm -f atms.grib2* atms_*.grib2*
+      - name: Commit and push changes
+        run: |
+          set -euo pipefail
+          git config --global user.name "subhrajitjubu"
+          git config --global user.email "66462700+subhrajitjubu@users.noreply.github.com"
+          # no pull here: generated files are untracked in the root and a
+          # merge would abort on them; commit first, retry push below instead
+          moved=0
+          for d in ./p*/; do
+            [ -d "$d" ] || continue
+            lev=$(basename "$d")
+            mkdir -p "IFS/$lev"
+            if compgen -G "$d*.mbin" >/dev/null; then
+              mv -f "$d"*.mbin "IFS/$lev/"
+              moved=1
+            fi
+            rm -f "$d"*.json
+            rmdir "$d" 2>/dev/null || true
+          done
+          for f in ./*.mbin; do
+            [ -e "$f" ] || continue
+            mv -f "$f" IFS/
+            moved=1
+          done
+          # legacy JSON is no longer committed; only .mbin + derived/ remain
+          rm -f ./*.json
+          find IFS -path 'IFS/derived' -prune -o -type f -name '*.json' -exec rm -f {} +
+          if [ "$moved" -eq 0 ]; then echo 'No .mbin produced; skipping commit.'; exit 0; fi
+          # derived synoptic products (computed from IFS/ after files are moved in)
+          source venv/bin/activate
+          python -u compute_derived.py IFS || exit 1
+          git add -A IFS/
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+            exit 0
+          fi
+          # Single-commit history: the data folder is replaced each run, so a
+          # fresh root commit keeps .git small and fast to clone/serve.
+          MSG="Update IFS .mbin + derived (${IFS_CYCLE}Z)"
+          BASE=$(git rev-parse HEAD)
+          attempt=1
+          while :; do
+            TREE=$(git write-tree)
+            NEW=$(git commit-tree "$TREE" -m "$MSG")
+            git update-ref refs/heads/main "$NEW"
+            if git push origin main --force-with-lease=main:"$BASE"; then
+              break
+            fi
+            if [ "$attempt" -ge 3 ]; then
+              echo "push failed after retries"
+              exit 1
+            fi
+            echo "push rejected - retrying on top of origin/main"
+            git fetch origin main
+            BASE=$(git rev-parse FETCH_HEAD)
+            git read-tree "$BASE"
+            git add -A IFS/
+            attempt=$((attempt + 1))
+          done
